@@ -31,6 +31,9 @@ pnpm-debug.log*
 # env files (can opt-in for committing if needed)
 .env*
 
+# Arduino secrets (never commit Wi-Fi password or HUB_DEVICE_TOKEN)
+firmware/**/secrets.h
+
 # vercel
 .vercel
 

@@ -1,5 +1,10 @@
-import { AccountPreview } from "@/components/account-preview"
+import { Suspense } from "react"
+import { AuthForm } from "@/components/auth-form"
 
 export default function LoginPage() {
-  return <AccountPreview mode="login" />
+  return (
+    <Suspense>
+      <AuthForm mode="login" />
+    </Suspense>
+  )
 }
