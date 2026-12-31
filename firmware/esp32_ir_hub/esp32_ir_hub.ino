@@ -48,10 +48,12 @@
 #define HUB_FIRMWARE_VERSION "1.0.0-http-supabase"
 #endif
 
-// Thời gian poll lệnh bình thường (ms) và backoff khi mất mạng/lỗi API
-static constexpr unsigned long POLL_INTERVAL_MS = 700;
+// Short long-poll: ESP32 giữ kết nối chờ lệnh tối đa 6s trên Vercel.
+// Khi có lệnh mới, server trả ngay lập tức (~100-200ms) và giảm mạnh số request/ngày.
+static constexpr unsigned long POLL_INTERVAL_MS = 50;
+static constexpr unsigned long POLL_WAIT_MS = 6000;
 static constexpr unsigned long POLL_BACKOFF_MAX_MS = 10000;
-static constexpr unsigned long HTTP_TIMEOUT_MS = 5000;
+static constexpr unsigned long HTTP_TIMEOUT_MS = POLL_WAIT_MS + 4000;
 static constexpr unsigned long LEARN_TIMEOUT_MS = 30000;
 static constexpr size_t SEEN_REQUEST_BUFFER_SIZE = 16;
 
@@ -60,8 +62,15 @@ static String seenRequestIds[SEEN_REQUEST_BUFFER_SIZE];
 static size_t seenIndex = 0;
 static Preferences prefs;
 
+// Giữ chung 1 phiên TLS ấm giữa poll và ACK để tránh handshake ~500-900ms mỗi lệnh
+static WiFiClientSecure sharedClient;
+static bool tlsConfigured = false;
+static unsigned long tlsStartedAt = 0;
+
 static unsigned long currentBackoffMs = POLL_INTERVAL_MS;
 static unsigned long lastPollAt = 0;
+static unsigned long lastIdleLogAt = 0;
+static bool loggedFirstIdlePoll = false;
 
 // Root CA (tùy chọn cho TLS pinning). Nếu muốn kiểm tra chứng chỉ đầy đủ,
 // đặt ROOT_CA_PEM thành PEM gốc (ví dụ ISRG Root X1 / GlobalSign) của domain Vercel của bạn.
@@ -101,6 +110,27 @@ static void configureTls(WiFiClientSecure& client) {
   } else if (USE_INSECURE_TLS) {
     client.setInsecure();
   }
+  client.setHandshakeTimeout(5);
+  client.setTimeout(10);
+}
+
+static void ensureSharedTls() {
+  if (!tlsConfigured) {
+    configureTls(sharedClient);
+    tlsConfigured = true;
+    tlsStartedAt = millis();
+  } else if (!sharedClient.connected() && millis() - tlsStartedAt > 120000) {
+    sharedClient.stop();
+    configureTls(sharedClient);
+    tlsStartedAt = millis();
+  }
+}
+
+static void resetSharedTls() {
+  sharedClient.stop();
+  configureTls(sharedClient);
+  tlsConfigured = true;
+  tlsStartedAt = millis();
 }
 
 static void connectWiFi() {
@@ -108,6 +138,7 @@ static void connectWiFi() {
 
   Serial.printf("[WiFi] Đang kết nối %s...\n", WIFI_SSID);
   WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false); // Tắt modem sleep để giảm trễ 100-300ms khi nhận lệnh
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
 
   unsigned long start = millis();
@@ -160,16 +191,18 @@ static bool sendAck(
 ) {
   if (WiFi.status() != WL_CONNECTED) return false;
 
-  WiFiClientSecure client;
-  configureTls(client);
+  unsigned long ackStart = millis();
+  ensureSharedTls();
 
   HTTPClient http;
   String url = String(API_BASE_URL) + "/api/hub/commands/" + commandId + "/ack";
-  if (!http.begin(client, url)) {
+  if (!http.begin(sharedClient, url)) {
     Serial.println("[ACK] Không khởi tạo được kết nối HTTP");
+    resetSharedTls();
     return false;
   }
 
+  http.setReuse(true);
   http.setTimeout(HTTP_TIMEOUT_MS);
   http.addHeader("Content-Type", "application/json");
   http.addHeader("Authorization", String("Bearer ") + HUB_DEVICE_TOKEN);
@@ -198,10 +231,13 @@ static bool sendAck(
   serializeJson(doc, body);
 
   int httpCode = http.POST(body);
-  String resp = http.getString();
+  String resp = (httpCode > 0 && httpCode != 204) ? http.getString() : String();
   http.end();
+  if (httpCode <= 0 || httpCode >= 400) {
+    resetSharedTls();
+  }
 
-  Serial.printf("[ACK] HTTP %d | %s\n", httpCode, resp.c_str());
+  Serial.printf("[ACK] HTTP %d (%lu ms) | %s\n", httpCode, millis() - ackStart, resp.c_str());
   return httpCode >= 200 && httpCode < 300;
 }
 
@@ -265,7 +301,7 @@ static void handleIrLearn(
       const auto& data = IrReceiver.decodedIRData;
       bool isRepeat = (data.flags & IRDATA_FLAGS_IS_REPEAT) != 0;
 
-      if (!isRepeat && data.protocol == NEC && data.command <= 255) {
+      if (data.protocol == NEC && !isRepeat && data.command <= 255) {
         char buf[20];
         snprintf(buf, sizeof(buf), "0x%04X:0x%02X",
                  (unsigned int)data.address,
@@ -275,6 +311,12 @@ static void handleIrLearn(
         IrReceiver.resume();
         break;
       }
+      Serial.printf("[LEARN] Bỏ qua tín hiệu: protocol=%d (%s) addr=0x%04X cmd=0x%02X repeat=%d\n",
+                    (int)data.protocol,
+                    getProtocolString(data.protocol),
+                    (unsigned int)data.address,
+                    (unsigned int)data.command,
+                    isRepeat ? 1 : 0);
       IrReceiver.resume();
     }
     delay(20);
@@ -292,43 +334,64 @@ static void handleIrLearn(
   }
 }
 
+static bool loggedFirstAttempt = false;
+
 static void pollNextCommand() {
   if (WiFi.status() != WL_CONNECTED) return;
 
-  WiFiClientSecure client;
-  configureTls(client);
+  if (!loggedFirstAttempt) {
+    loggedFirstAttempt = true;
+    Serial.printf("[POLL] Đang gọi %s/api/hub/commands/next ...\n", API_BASE_URL);
+  }
+
+  ensureSharedTls();
 
   HTTPClient http;
   String url = String(API_BASE_URL) + "/api/hub/commands/next";
-  if (!http.begin(client, url)) {
+  if (!http.begin(sharedClient, url)) {
+    Serial.println("[POLL] Không khởi tạo được kết nối HTTPS.");
+    resetSharedTls();
     currentBackoffMs = min(currentBackoffMs * 2, POLL_BACKOFF_MAX_MS);
     return;
   }
 
+  http.setReuse(true);
   http.setTimeout(HTTP_TIMEOUT_MS);
   http.addHeader("Content-Type", "application/json");
   http.addHeader("Authorization", String("Bearer ") + HUB_DEVICE_TOKEN);
 
   JsonDocument reqBody;
   reqBody["firmwareVersion"] = HUB_FIRMWARE_VERSION;
+  reqBody["waitMs"] = POLL_WAIT_MS;
   String body;
   serializeJson(reqBody, body);
 
   int httpCode = http.POST(body);
-  String payload = http.getString();
-  http.end();
 
+  // KHÔNG gọi http.getString() với HTTP 204 hoặc lỗi <= 0 để tránh treo WiFiClientSecure trên ESP32-S3
   if (httpCode == 204) {
-    // Không có lệnh đang chờ
+    http.end();
     currentBackoffMs = POLL_INTERVAL_MS;
+    unsigned long now = millis();
+    if (!loggedFirstIdlePoll || now - lastIdleLogAt >= 12000) {
+      loggedFirstIdlePoll = true;
+      lastIdleLogAt = now;
+      Serial.printf("[POLL] OK (204) - giữ kết nối chờ lệnh (heap=%u)\n", ESP.getFreeHeap());
+    }
     return;
   }
 
   if (httpCode != 200) {
-    Serial.printf("[POLL] HTTP %d | %s\n", httpCode, payload.c_str());
+    String errBody = (httpCode > 0) ? http.getString() : String(http.errorToString(httpCode));
+    http.end();
+    resetSharedTls();
+    Serial.printf("[POLL] HTTP %d | %s\n", httpCode, errBody.c_str());
     currentBackoffMs = min(currentBackoffMs * 2, POLL_BACKOFF_MAX_MS);
     return;
   }
+
+  String payload = http.getString();
+  http.end();
 
   currentBackoffMs = POLL_INTERVAL_MS;
 
@@ -352,6 +415,8 @@ static void pollNextCommand() {
     Serial.println("[POLL] Gói lệnh thiếu trường bắt buộc.");
     return;
   }
+
+  Serial.printf("[POLL] Nhận lệnh: %s (id=%s)\n", type, commandId.c_str());
 
   if (strcmp(type, "ir.send") == 0) {
     handleIrSend(commandId, requestId, deviceId, cmd["code"].as<const char*>());
@@ -396,4 +461,5 @@ void loop() {
     lastPollAt = now;
     pollNextCommand();
   }
+  delay(10);
 }

@@ -44,12 +44,6 @@ export function SectionCards({
       icon: Radio,
       note: hasHub ? "Kết nối HTTP qua API" : "Tạo Hub trong Cài đặt",
     },
-    {
-      label: "Thao tác",
-      value: activityCount,
-      icon: Activity,
-      note: "Nhật ký gần nhất",
-    },
   ]
 
   return (

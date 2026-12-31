@@ -10,7 +10,7 @@
 #define API_BASE_URL "https://smart-home-one-snowy.vercel.app"
 
 // Token riêng của ESP32-S3 Hub (tạo từ trang Cài đặt trên web, chỉ hiện 1 lần)
-#define HUB_DEVICE_TOKEN "irhub_MUCtdlBDUVt6zIP-qa_ZqZtY5DM8oP6-"
+#define HUB_DEVICE_TOKEN "irhub_bN4b9fMthGjGRWSpGMIG8EGNJ-_9ABSv"
 
 // Phiên bản firmware hiển thị trên web
 #define HUB_FIRMWARE_VERSION "1.0.0-http-supabase"

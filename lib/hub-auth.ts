@@ -16,6 +16,14 @@ export type VerifiedHub = {
   name: string
 }
 
+type SecretWithHub = {
+  hub_id: string
+  hubs:
+    | { id: string; owner_id: string; name: string }
+    | { id: string; owner_id: string; name: string }[]
+    | null
+}
+
 export async function verifyHubBearerToken(
   request: Request
 ): Promise<VerifiedHub | null> {
@@ -27,21 +35,18 @@ export async function verifyHubBearerToken(
   const tokenHash = hashHubToken(token)
   const admin = createAdminClient()
 
-  const { data: secret, error: secretError } = await admin
+  // 1 truy vấn join thay vì 2 lượt tuần tự để giảm độ trễ mỗi lần poll/ACK
+  const { data: secret, error } = await admin
     .from("hub_secrets")
-    .select("hub_id")
+    .select("hub_id, hubs(id, owner_id, name)")
     .eq("token_hash", tokenHash)
     .maybeSingle()
 
-  if (secretError || !secret?.hub_id) return null
+  if (error || !secret) return null
 
-  const { data: hub, error: hubError } = await admin
-    .from("hubs")
-    .select("id, owner_id, name")
-    .eq("id", secret.hub_id)
-    .maybeSingle()
-
-  if (hubError || !hub) return null
+  const row = secret as unknown as SecretWithHub
+  const hub = Array.isArray(row.hubs) ? row.hubs[0] : row.hubs
+  if (!hub) return null
 
   return {
     hubId: hub.id,

@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto"
+import { after } from "next/server"
 import { z } from "zod"
 import { resolveTargetHub } from "@/lib/hub-target"
 import { hubCommandSchema } from "@/lib/ir-messages"
@@ -94,18 +95,30 @@ export async function POST(request: Request) {
       )
     }
 
-    await supabase.from("activities").insert({
-      owner_id: user.id,
-      hub_id: hub.id,
-      device_id: body.data.deviceId ?? null,
-      command_id: command.id,
-      title: body.data.buttonName
-        ? `Gửi nút ${body.data.buttonName}`
-        : `Gửi mã ${body.data.code.trim()}`,
-      detail: body.data.deviceName
-        ? `${body.data.deviceName} · Đang chờ ESP32`
-        : "Đang chờ ESP32",
-      status: "pending",
+    // Ghi nhật ký sau khi trả response 202 để giảm độ trễ phản hồi nút bấm
+    const ownerId = user.id
+    const hubId = hub.id
+    const deviceId = body.data.deviceId ?? null
+    const buttonName = body.data.buttonName
+    const deviceName = body.data.deviceName
+    const code = body.data.code.trim()
+    after(async () => {
+      try {
+        const bgClient = await createClient()
+        await bgClient.from("activities").insert({
+          owner_id: ownerId,
+          hub_id: hubId,
+          device_id: deviceId,
+          command_id: command.id,
+          title: buttonName ? `Gửi nút ${buttonName}` : `Gửi mã ${code}`,
+          detail: deviceName
+            ? `${deviceName} · Đang chờ ESP32`
+            : "Đang chờ ESP32",
+          status: "pending",
+        })
+      } catch {
+        // Best-effort log; không ảnh hưởng luồng phát IR
+      }
     })
 
     return Response.json(

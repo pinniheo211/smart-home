@@ -682,9 +682,11 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       const deadline = Date.parse(created.expiresAt) || Date.now() + 16_000
       onProgress?.(`Đang chờ ESP32 thực thi ${button.name}…`)
 
-      // Poll trạng thái thực tế từ API đến khi ESP32 trả kết quả hoặc hết hạn
+      // Poll nhanh trạng thái thực tế từ API (150ms lần đầu, 250ms các lần sau)
+      let firstPoll = true
       while (Date.now() < deadline + 1500) {
-        await wait(500)
+        await wait(firstPoll ? 150 : 250)
+        firstPoll = false
         const statusRes = await fetch(
           `/api/commands/${encodeURIComponent(commandId)}`,
           { cache: "no-store" }
