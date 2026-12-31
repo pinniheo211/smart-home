@@ -742,8 +742,15 @@ static void executeIrSend(
   Serial.printf("[%s] Đã phát NEC 0x%04X:0x%02X (%lu ms)\n",
                 viaWs ? "WS-IR" : "HTTP-IR", address, command, elapsed);
 
-  if (viaWs) sendWsAck(requestId, true, "", "", elapsed);
-  else sendHttpAck(commandId, requestId, deviceId, true, "ir.sent", "", "");
+  if (viaWs) {
+    sendWsAck(requestId, true, "", "", elapsed);
+    // Nếu lệnh được đẩy từ nhánh HTTP (/api/esp32/send) kèm commandId, cập nhật luôn DB
+    if (!commandId.isEmpty()) {
+      sendHttpAck(commandId, requestId, deviceId, true, "ir.sent", "", "");
+    }
+  } else {
+    sendHttpAck(commandId, requestId, deviceId, true, "ir.sent", "", "");
+  }
 }
 
 static void startIrLearn(
@@ -778,8 +785,14 @@ static void tickIrLearn() {
     learnActive = false;
     setStatusLed(false);
     Serial.println("[LEARN] Hết thời gian chờ tín hiệu NEC.");
-    if (learnViaWs) sendWsAck(learnRequestId, false, "", "Hết thời gian chờ học tín hiệu NEC.", 0);
-    else sendHttpAck(learnCommandId, learnRequestId, learnDeviceId, false, "hub.error", "", "Het thoi gian hoc tin hieu NEC");
+    if (learnViaWs) {
+      sendWsAck(learnRequestId, false, "", "Hết thời gian chờ học tín hiệu NEC.", 0);
+      if (!learnCommandId.isEmpty()) {
+        sendHttpAck(learnCommandId, learnRequestId, learnDeviceId, false, "hub.error", "", "Het thoi gian hoc tin hieu NEC");
+      }
+    } else {
+      sendHttpAck(learnCommandId, learnRequestId, learnDeviceId, false, "hub.error", "", "Het thoi gian hoc tin hieu NEC");
+    }
     return;
   }
 
@@ -800,8 +813,14 @@ static void tickIrLearn() {
       markRequestExecuted(learnRequestId);
       Serial.printf("[LEARN] Đã học được NEC: %s\n", captured.c_str());
 
-      if (learnViaWs) sendWsAck(learnRequestId, true, captured, "", 0);
-      else sendHttpAck(learnCommandId, learnRequestId, learnDeviceId, true, "ir.learned", captured, "");
+      if (learnViaWs) {
+        sendWsAck(learnRequestId, true, captured, "", 0);
+        if (!learnCommandId.isEmpty()) {
+          sendHttpAck(learnCommandId, learnRequestId, learnDeviceId, true, "ir.learned", captured, "");
+        }
+      } else {
+        sendHttpAck(learnCommandId, learnRequestId, learnDeviceId, true, "ir.learned", captured, "");
+      }
       return;
     }
 
@@ -838,7 +857,16 @@ static void handleWsMessage(uint8_t* raw, size_t length) {
 
   if (strcmp(event, "broadcast") == 0) {
     const char* innerEvent = doc["payload"]["event"].as<const char*>();
-    if (!innerEvent || strcmp(innerEvent, "cmd") != 0) return;
+    if (!innerEvent) return;
+
+    // Web vừa mở gửi hub.ping -> trả lời hub.online ngay lập tức (~100ms)
+    if (strcmp(innerEvent, "hub.ping") == 0) {
+      lastOnlineAnnounceAt = millis();
+      sendWsOnline();
+      return;
+    }
+
+    if (strcmp(innerEvent, "cmd") != 0) return;
 
     JsonObject data = doc["payload"]["payload"];
     if (data.isNull()) return;
@@ -849,8 +877,9 @@ static void handleWsMessage(uint8_t* raw, size_t length) {
     int64_t expiresAtMs = data["expiresAtMs"].isNull() ? 0 : data["expiresAtMs"].as<int64_t>();
     if (!type || requestId.isEmpty()) return;
 
+    String commandId = data["commandId"].isNull() ? String("") : data["commandId"].as<String>();
     if (strcmp(type, "ir.send") == 0) {
-      executeIrSend(true, "", requestId, deviceId, data["code"].as<const char*>(), expiresAtMs);
+      executeIrSend(true, commandId, requestId, deviceId, data["code"].as<const char*>(), expiresAtMs);
     } else if (strcmp(type, "ir.learn") == 0) {
       unsigned long timeoutMs = LEARN_TIMEOUT_MS;
       if (expiresAtMs > 0) {
@@ -861,7 +890,7 @@ static void handleWsMessage(uint8_t* raw, size_t length) {
         }
         timeoutMs = min(static_cast<unsigned long>(rem), LEARN_TIMEOUT_MS);
       }
-      startIrLearn(true, "", requestId, deviceId, timeoutMs);
+      startIrLearn(true, commandId, requestId, deviceId, timeoutMs);
     }
   }
 }

@@ -5,6 +5,7 @@ import { resolveTargetHub } from "@/lib/hub-target"
 import { hubCommandSchema } from "@/lib/ir-messages"
 import { parseNecCode } from "@/lib/ir-signal"
 import { SEND_COMMAND_TTL_MS } from "@/lib/ir-types"
+import { pushCommandToHubRealtime } from "@/lib/realtime-push"
 import { createClient } from "@/lib/supabase/server"
 
 const uuidOptional = z.string().uuid().optional()
@@ -62,7 +63,8 @@ export async function POST(request: Request) {
     }
 
     const requestId = randomUUID()
-    const expiresAt = new Date(Date.now() + SEND_COMMAND_TTL_MS).toISOString()
+    const expiresAtMs = Date.now() + SEND_COMMAND_TTL_MS
+    const expiresAt = new Date(expiresAtMs).toISOString()
 
     const commandPayload = hubCommandSchema.parse({
       version: 1,
@@ -95,7 +97,7 @@ export async function POST(request: Request) {
       )
     }
 
-    // Ghi nhật ký sau khi trả response 202 để giảm độ trễ phản hồi nút bấm
+    // Đẩy lệnh qua Realtime REST + ghi nhật ký sau khi trả 202
     const ownerId = user.id
     const hubId = hub.id
     const deviceId = body.data.deviceId ?? null
@@ -103,22 +105,31 @@ export async function POST(request: Request) {
     const deviceName = body.data.deviceName
     const code = body.data.code.trim()
     after(async () => {
-      try {
-        const bgClient = await createClient()
-        await bgClient.from("activities").insert({
-          owner_id: ownerId,
-          hub_id: hubId,
-          device_id: deviceId,
-          command_id: command.id,
-          title: buttonName ? `Gửi nút ${buttonName}` : `Gửi mã ${code}`,
-          detail: deviceName
-            ? `${deviceName} · Đang chờ ESP32`
-            : "Đang chờ ESP32",
-          status: "pending",
-        })
-      } catch {
-        // Best-effort log; không ảnh hưởng luồng phát IR
-      }
+      await Promise.allSettled([
+        pushCommandToHubRealtime({
+          hubId,
+          commandId: command.id,
+          requestId,
+          deviceId: deviceId ?? hubId,
+          type: "ir.send",
+          code,
+          expiresAtMs,
+        }),
+        (async () => {
+          const bgClient = await createClient()
+          await bgClient.from("activities").insert({
+            owner_id: ownerId,
+            hub_id: hubId,
+            device_id: deviceId,
+            command_id: command.id,
+            title: buttonName ? `Gửi nút ${buttonName}` : `Gửi mã ${code}`,
+            detail: deviceName
+              ? `${deviceName} · Đang chờ ESP32`
+              : "Đang chờ ESP32",
+            status: "pending",
+          })
+        })(),
+      ])
     })
 
     return Response.json(

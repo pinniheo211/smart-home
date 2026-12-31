@@ -496,7 +496,16 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         }
       })
       .subscribe(status => {
-        entry.subscribed = status === "SUBSCRIBED"
+        const isSub = status === "SUBSCRIBED"
+        entry.subscribed = isSub
+        if (isSub) {
+          // Hỏi ngay trạng thái ESP32 để nhận hub.online tức thì (~100ms) thay vì đợi 15s
+          void channel.send({
+            type: "broadcast",
+            event: "hub.ping",
+            payload: { ts: Date.now() },
+          })
+        }
       })
 
     return () => {

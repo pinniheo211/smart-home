@@ -1,9 +1,11 @@
 import { randomUUID } from "node:crypto"
+import { after } from "next/server"
 import { z } from "zod"
 import { resolveTargetHub } from "@/lib/hub-target"
 import { hubCommandSchema, hubEventSchema } from "@/lib/ir-messages"
 import { necCodeSchema } from "@/lib/ir-signal"
 import { LEARN_COMMAND_TTL_MS } from "@/lib/ir-types"
+import { pushCommandToHubRealtime } from "@/lib/realtime-push"
 import { createAdminClient } from "@/lib/supabase/admin"
 import { createClient } from "@/lib/supabase/server"
 
@@ -48,7 +50,8 @@ export async function POST(request: Request) {
     }
 
     const requestId = randomUUID()
-    const expiresAt = new Date(Date.now() + LEARN_COMMAND_TTL_MS).toISOString()
+    const expiresAtMs = Date.now() + LEARN_COMMAND_TTL_MS
+    const expiresAt = new Date(expiresAtMs).toISOString()
 
     const commandPayload = hubCommandSchema.parse({
       version: 1,
@@ -87,6 +90,18 @@ export async function POST(request: Request) {
       title: "Học tín hiệu IR",
       detail: `${hub.name} · Đang chờ tín hiệu`,
       status: "pending",
+    })
+
+    const targetDeviceId = parsed.data.deviceId ?? hub.id
+    after(async () => {
+      await pushCommandToHubRealtime({
+        hubId: hub.id,
+        commandId: command.id,
+        requestId,
+        deviceId: targetDeviceId,
+        type: "ir.learn",
+        expiresAtMs,
+      })
     })
 
     return Response.json(
@@ -170,7 +185,10 @@ export async function GET(request: Request) {
 
       await admin
         .from("activities")
-        .update({ status: "expired", detail: "Hết thời gian chờ học tín hiệu" })
+        .update({
+          status: "expired",
+          detail: "Hết thời gian chờ học tín hiệu",
+        })
         .eq("command_id", data.id)
         .eq("owner_id", user.id)
         .eq("status", "pending")

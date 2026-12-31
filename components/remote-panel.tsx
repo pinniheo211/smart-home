@@ -1,7 +1,17 @@
 "use client"
 
 import { useState } from "react"
-import { ArrowLeft, Pencil, Plus, Radio, RotateCcw, Trash2 } from "lucide-react"
+import {
+  ArrowLeft,
+  LayoutGrid,
+  Maximize2,
+  Minimize2,
+  Pencil,
+  Plus,
+  Radio,
+  RotateCcw,
+  Trash2,
+} from "lucide-react"
 import { Button } from "@/components/ui/button"
 import {
   Card,
@@ -11,13 +21,49 @@ import {
   CardTitle,
 } from "@/components/ui/card"
 import { Badge } from "@/components/ui/badge"
-import { RemoteCanvas, buttonLayouts, shapes } from "@/components/remote-canvas"
+import {
+  RemoteCanvas,
+  buttonLayouts,
+  computeDefaultCanvasHeight,
+  defaultLayout,
+  shapes,
+} from "@/components/remote-canvas"
 import {
   type ButtonLayout,
   type Device,
   type RemoteButton,
   type RemoteShape,
 } from "@/lib/demo-data"
+
+type CanvasPrefs = { extraHeight: number; wide: boolean }
+
+function prefsKey(deviceId: string) {
+  return `smart-ir-hub.canvas.${deviceId}`
+}
+
+function readCanvasPrefs(deviceId: string): CanvasPrefs {
+  if (typeof window === "undefined") return { extraHeight: 0, wide: false }
+  try {
+    const raw = window.localStorage.getItem(prefsKey(deviceId))
+    if (!raw) return { extraHeight: 0, wide: false }
+    const parsed = JSON.parse(raw) as Partial<CanvasPrefs>
+    return {
+      extraHeight:
+        typeof parsed.extraHeight === "number" ? parsed.extraHeight : 0,
+      wide: Boolean(parsed.wide),
+    }
+  } catch {
+    return { extraHeight: 0, wide: false }
+  }
+}
+
+function writeCanvasPrefs(deviceId: string, prefs: CanvasPrefs) {
+  try {
+    window.localStorage.setItem(prefsKey(deviceId), JSON.stringify(prefs))
+  } catch {
+    // Bỏ qua nếu trình duyệt chặn localStorage
+  }
+}
 
 export function RemotePanel({
   device,
@@ -48,13 +94,81 @@ export function RemotePanel({
   const [selected, setSelected] = useState<string | null>(null)
   const [feedback, setFeedback] = useState("")
   const [inFlight, setInFlight] = useState(0)
-  const layouts = buttonLayouts(device.buttons)
+  const [canvasPrefs, setCanvasPrefs] = useState<CanvasPrefs>(() =>
+    readCanvasPrefs(device.id)
+  )
+
+  const frame = device.frame ?? "square"
+  const baseHeight = computeDefaultCanvasHeight(device.buttons.length, frame)
+  const displayHeight =
+    baseHeight === null && canvasPrefs.extraHeight <= 0
+      ? null
+      : Math.max(
+          520,
+          Math.min(2400, (baseHeight ?? 620) + canvasPrefs.extraHeight)
+        )
+  const effectiveHeightPx = displayHeight ?? 620
+  const layouts = buttonLayouts(device.buttons, effectiveHeightPx)
   const selectedIndex = device.buttons.findIndex(
     button => button.id === selected
   )
   const current = device.buttons[selectedIndex]
   const layout = layouts[selectedIndex]
-  const frame = device.frame ?? "square"
+
+  function updateCanvasPrefs(next: CanvasPrefs) {
+    const clamped: CanvasPrefs = {
+      extraHeight: Math.max(-200, Math.min(1800, next.extraHeight)),
+      wide: next.wide,
+    }
+    setCanvasPrefs(clamped)
+    writeCanvasPrefs(device.id, clamped)
+  }
+
+  // Đổi chiều cao khung nhưng giữ NGUYÊN kích thước pixel và vị trí Y của tất cả nút bên trong
+  function changeCanvasHeight(nextExtraHeight: number, previousHeightPx?: number) {
+    const basePx = baseHeight ?? 620
+    const oldHeightPx =
+      previousHeightPx ??
+      Math.max(520, Math.min(2400, basePx + canvasPrefs.extraHeight))
+
+    // Không cho thu gọn làm cắt ngang nút nằm thấp nhất
+    const maxBottomRatio =
+      layouts.length > 0
+        ? Math.max(...layouts.map(item => (item.y + item.height) / 100))
+        : 0
+    const minNeededHeightPx = Math.max(
+      520,
+      Math.ceil(maxBottomRatio * oldHeightPx) + 20
+    )
+
+    const targetHeightPx = Math.max(
+      minNeededHeightPx,
+      Math.min(2400, basePx + nextExtraHeight)
+    )
+    const finalExtra = Math.round(targetHeightPx - basePx)
+
+    if (targetHeightPx !== oldHeightPx && device.buttons.length > 0) {
+      const ratio = oldHeightPx / targetHeightPx
+      onReorder(
+        device.buttons.map((button, index) => {
+          const item = layouts[index]
+          return {
+            ...button,
+            layout: {
+              ...item,
+              y: item.y * ratio,
+              height: item.height * ratio,
+            },
+          }
+        })
+      )
+    }
+
+    updateCanvasPrefs({
+      ...canvasPrefs,
+      extraHeight: finalExtra,
+    })
+  }
 
   function change(id: string, next: ButtonLayout) {
     onReorder(
@@ -69,17 +183,41 @@ export function RemotePanel({
     if (!current || !layout) return
     if (shape === "arc") {
       change(current.id, { ...layout, shape })
-    } else {
+    } else if (shape === "circle") {
       const size = Math.min(layout.width, layout.height)
       change(current.id, { ...layout, shape, width: size, height: size })
+    } else {
+      change(current.id, { ...layout, shape })
     }
   }
 
   function resize(delta: number) {
     if (!current || !layout) return
-    const max = Math.min(100 - layout.x, 100 - layout.y)
-    const size = Math.max(10, Math.min(max, layout.width + delta))
-    change(current.id, { ...layout, width: size, height: size })
+    const maxW = 100 - layout.x
+    const maxH = 100 - layout.y
+    if (layout.shape === "circle") {
+      const size = Math.max(6, Math.min(Math.min(maxW, maxH), layout.width + delta))
+      change(current.id, { ...layout, width: size, height: size })
+    } else {
+      change(current.id, {
+        ...layout,
+        width: Math.max(8, Math.min(maxW, layout.width + delta)),
+        height: Math.max(6, Math.min(maxH, layout.height + delta)),
+      })
+    }
+  }
+
+  function autoArrange() {
+    const count = device.buttons.length
+    onReorder(
+      device.buttons.map((button, index) => ({
+        ...button,
+        layout: {
+          ...defaultLayout(index, count, effectiveHeightPx),
+          shape: button.layout?.shape ?? "square",
+        },
+      }))
+    )
   }
 
   function send(button: RemoteButton) {
@@ -111,8 +249,7 @@ export function RemotePanel({
               {device.room} · {device.buttons.length} nút điều khiển
             </CardDescription>
             <Badge variant="outline" className="mt-3">
-              <Radio size={13} />{" "}
-              {editing ? "Chỉnh sửa remote" : "Remote IR"}
+              <Radio size={13} /> {editing ? "Chỉnh sửa remote" : "Remote IR"}
             </Badge>
           </div>
           {editing && (
@@ -124,22 +261,73 @@ export function RemotePanel({
         <CardContent className="space-y-5">
           {editing && (
             <div className="space-y-4 rounded-xl border bg-muted/20 p-4">
-              <div>
-                <p className="mb-2 text-sm font-medium">Khung remote</p>
-                <div className="flex flex-wrap gap-2">
-                  {shapes.map(shape => (
+              <div className="grid gap-4 md:grid-cols-2">
+                <div>
+                  <p className="mb-2 text-sm font-medium">Khung remote</p>
+                  <div className="flex flex-wrap gap-2">
+                    {shapes.map(shape => (
+                      <Button
+                        key={shape.value}
+                        size="sm"
+                        variant={frame === shape.value ? "default" : "outline"}
+                        aria-pressed={frame === shape.value}
+                        onClick={() => onFrame(shape.value)}
+                      >
+                        {shape.label}
+                      </Button>
+                    ))}
+                  </div>
+                </div>
+                <div>
+                  <p className="mb-2 text-sm font-medium">
+                    Không gian kéo thả
+                    {displayHeight ? ` (${displayHeight}px)` : ""}
+                  </p>
+                  <div className="flex flex-wrap gap-2">
                     <Button
-                      key={shape.value}
                       size="sm"
-                      variant={frame === shape.value ? "default" : "outline"}
-                      aria-pressed={frame === shape.value}
-                      onClick={() => onFrame(shape.value)}
+                      variant="outline"
+                      onClick={() =>
+                        changeCanvasHeight(canvasPrefs.extraHeight - 140)
+                      }
                     >
-                      {shape.label}
+                      − Thu gọn
                     </Button>
-                  ))}
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={() =>
+                        changeCanvasHeight(canvasPrefs.extraHeight + 140)
+                      }
+                    >
+                      + Mở rộng khung
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant={canvasPrefs.wide ? "default" : "outline"}
+                      aria-pressed={canvasPrefs.wide}
+                      onClick={() =>
+                        updateCanvasPrefs({
+                          ...canvasPrefs,
+                          wide: !canvasPrefs.wide,
+                        })
+                      }
+                    >
+                      {canvasPrefs.wide ? <Minimize2 /> : <Maximize2 />}
+                      {canvasPrefs.wide ? "Vừa" : "Rộng"}
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={autoArrange}
+                      disabled={device.buttons.length === 0}
+                    >
+                      <LayoutGrid /> Tự xếp lại
+                    </Button>
+                  </div>
                 </div>
               </div>
+
               <div>
                 <label
                   className="mb-2 block text-sm font-medium"
@@ -178,25 +366,23 @@ export function RemotePanel({
                       </Button>
                     ))}
                   </div>
-                  {layout.shape !== "arc" && (
-                    <div className="flex items-center gap-2">
-                      <span className="text-sm">Kích thước</span>
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        onClick={() => resize(-2)}
-                      >
-                        −
-                      </Button>
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        onClick={() => resize(2)}
-                      >
-                        +
-                      </Button>
-                    </div>
-                  )}
+                  <div className="flex items-center gap-2">
+                    <span className="text-sm">Kích thước</span>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={() => resize(-2)}
+                    >
+                      −
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={() => resize(2)}
+                    >
+                      +
+                    </Button>
+                  </div>
                   <div className="flex flex-wrap gap-2">
                     <Button
                       size="sm"
@@ -231,8 +417,13 @@ export function RemotePanel({
               frame={frame}
               editing={editing}
               selected={selected}
+              wide={canvasPrefs.wide}
+              extraHeight={canvasPrefs.extraHeight}
               onSelect={setSelected}
               onChange={change}
+              onHeightChange={(nextExtra, prevHeightPx) =>
+                changeCanvasHeight(nextExtra, prevHeightPx)
+              }
               onPress={button => {
                 void send(button)
               }}

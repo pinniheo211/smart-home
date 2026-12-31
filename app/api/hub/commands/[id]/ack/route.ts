@@ -73,12 +73,54 @@ export async function POST(
       )
     }
 
-    const row = Array.isArray(data) ? data[0] : data
+    let row = Array.isArray(data) ? data[0] : data
     if (!row) {
       return Response.json(
         { error: "Không tìm thấy lệnh thuộc hub này." },
         { status: 404 }
       )
+    }
+
+    // Nếu lệnh được đẩy qua Realtime Broadcast (chưa qua /commands/next claim), cập nhật trực tiếp từ pending
+    if (row.status === "pending") {
+      const resolvedError = (
+        errorMessage ?? (event.type === "hub.error" ? event.message : "")
+      ).slice(0, 200)
+      const isExpired =
+        Date.parse(row.expires_at) <= Date.now() && status === "failed"
+      const finalStatus = isExpired ? "expired" : status
+
+      const { data: directRow } = await admin
+        .from("ir_commands")
+        .update({
+          status: finalStatus,
+          completed_at: new Date().toISOString(),
+          result_event: event,
+          error_message: resolvedError || null,
+          attempt_count: (row.attempt_count ?? 0) + 1,
+        })
+        .eq("id", id)
+        .eq("hub_id", hub.hubId)
+        .eq("request_id", requestId)
+        .eq("status", "pending")
+        .select("*")
+        .maybeSingle()
+
+      if (directRow) {
+        row = directRow
+        await admin
+          .from("activities")
+          .update({
+            status: finalStatus,
+            detail:
+              finalStatus === "succeeded"
+                ? "Đã thực thi"
+                : finalStatus === "expired"
+                  ? "Hết hạn"
+                  : resolvedError || "Thực thi thất bại",
+          })
+          .eq("command_id", directRow.id)
+      }
     }
 
     return Response.json({
