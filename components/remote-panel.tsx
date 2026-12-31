@@ -47,7 +47,7 @@ export function RemotePanel({
 }) {
   const [selected, setSelected] = useState<string | null>(null)
   const [feedback, setFeedback] = useState("")
-  const [sending, setSending] = useState(false)
+  const [inFlight, setInFlight] = useState(0)
   const layouts = buttonLayouts(device.buttons)
   const selectedIndex = device.buttons.findIndex(
     button => button.id === selected
@@ -82,20 +82,18 @@ export function RemotePanel({
     change(current.id, { ...layout, width: size, height: size })
   }
 
-  async function send(button: RemoteButton) {
-    if (sending) return
-    setSending(true)
+  function send(button: RemoteButton) {
+    // Không khóa nút bấm để người dùng bấm liên tiếp (Vol+, Xuống, OK...) mượt như remote thật
+    setInFlight(count => count + 1)
     setFeedback("Đang gửi " + button.name + "…")
-    try {
-      const resultMessage = await onPress(button, msg => setFeedback(msg))
-      setFeedback(resultMessage)
-    } catch (error) {
-      setFeedback(
-        error instanceof Error ? error.message : "Không gửi được lệnh."
+    void onPress(button, msg => setFeedback(msg))
+      .then(resultMessage => setFeedback(resultMessage))
+      .catch(error =>
+        setFeedback(
+          error instanceof Error ? error.message : "Không gửi được lệnh."
+        )
       )
-    } finally {
-      setSending(false)
-    }
+      .finally(() => setInFlight(count => Math.max(0, count - 1)))
   }
 
   return (
@@ -226,11 +224,7 @@ export function RemotePanel({
               )}
             </div>
           )}
-          <p className="text-sm text-muted-foreground">
-            {editing
-              ? "Kéo nút đến vị trí bất kỳ trong khung. Chọn nút rồi kéo tay nắm góc để đổi kích thước. Bố cục tự lưu lên Supabase."
-              : "Chạm vào nút để tạo lệnh điều khiển trên Supabase gửi tới ESP32-S3."}
-          </p>
+
           {device.buttons.length ? (
             <RemoteCanvas
               buttons={device.buttons}
@@ -251,6 +245,7 @@ export function RemotePanel({
           {!editing && (
             <p role="status" className="min-h-5 text-sm text-muted-foreground">
               {feedback}
+              {inFlight > 1 ? ` (${inFlight} lệnh đang xử lý)` : ""}
             </p>
           )}
         </CardContent>

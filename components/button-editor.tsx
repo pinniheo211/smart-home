@@ -18,6 +18,7 @@ import {
   type RemoteButton,
   type RemoteIcon,
 } from "@/lib/demo-data"
+import { useWorkspace } from "@/components/workspace-provider"
 
 const iconLabels: Record<RemoteIcon, string> = {
   power: "Nguồn",
@@ -47,6 +48,7 @@ export function ButtonEditor({
   onClose: () => void
   onSave: (button: RemoteButton) => void
 }) {
+  const { isRealtimeReady, sendRealtimeLearn } = useWorkspace()
   const [name, setName] = useState(button?.name ?? "")
   const [icon, setIcon] = useState<RemoteIcon>(button?.icon ?? "power")
   const [color, setColor] = useState(button?.color ?? "slate")
@@ -57,11 +59,12 @@ export function ButtonEditor({
     "details"
   )
   const [commandId, setCommandId] = useState<string | null>(null)
+  const [transport, setTransport] = useState<"realtime" | "http">("http")
   const [error, setError] = useState("")
   const [starting, setStarting] = useState(false)
 
   useEffect(() => {
-    if (step !== "learning" || !commandId) return
+    if (step !== "learning" || transport !== "http" || !commandId) return
     const activeCommandId = commandId
     let active = true
     let timer: ReturnType<typeof setTimeout>
@@ -113,12 +116,29 @@ export function ButtonEditor({
       active = false
       clearTimeout(timer)
     }
-  }, [step, commandId])
+  }, [step, transport, commandId])
 
   async function startLearning() {
     setError("")
     setStarting(true)
     try {
+      // Ưu tiên gửi lệnh học qua Realtime WebSocket (tức thì, không chờ polling)
+      if (isRealtimeReady()) {
+        setTransport("realtime")
+        setStep("learning")
+        setStarting(false)
+        const result = await sendRealtimeLearn(deviceId)
+        if (result.ok && result.code && necCodeSchema.safeParse(result.code).success) {
+          setCode(result.code)
+          setStep("captured")
+        } else {
+          setError(result.error ?? "Học tín hiệu thất bại.")
+        }
+        return
+      }
+
+      // Dự phòng HTTP Supabase nếu ESP32 chưa kết nối WebSocket
+      setTransport("http")
       const response = await fetch("/api/esp32/learn", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -255,8 +275,9 @@ export function ButtonEditor({
         {step === "learning" && (
           <div className="space-y-4">
             <p className="text-sm">
-              Lệnh học đã gửi lên Supabase. Hướng remote về đầu thu IR và bấm
-              nút trong 30 giây.
+              {transport === "realtime"
+                ? "Đã gửi lệnh học qua Realtime WebSocket. Hướng remote về đầu thu IR và bấm nút trong 30 giây."
+                : "Lệnh học đã gửi lên Supabase. Hướng remote về đầu thu IR và bấm nút trong 30 giây."}
             </p>
             {error && (
               <Button onClick={() => void startLearning()} disabled={starting}>

@@ -130,7 +130,7 @@ export function RemoteCanvas({ buttons, frame, editing, selected, onSelect, onCh
   }
 
   const layouts = buttonLayouts(buttons)
-  return <div ref={canvas} className="relative mx-auto aspect-square w-full max-w-[520px] rounded-xl bg-muted/30">
+  return <div ref={canvas} className="relative mx-auto aspect-square w-full max-w-[520px] rounded-xl ">
     <div className="pointer-events-none absolute inset-0 text-border [&_ellipse]:fill-transparent [&_path]:fill-transparent [&_rect]:fill-transparent [&_ellipse]:stroke-current [&_path]:stroke-current [&_rect]:stroke-current [&_svg]:stroke-[3]">
       <ShapeOutline shape={frame} frame />
     </div>

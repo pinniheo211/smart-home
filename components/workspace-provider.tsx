@@ -26,7 +26,11 @@ import {
   type RemoteButton,
   type RemoteShape,
 } from "@/lib/demo-data"
+import type { RealtimeChannel } from "@supabase/supabase-js"
 import {
+  HUB_REALTIME_ONLINE_MS,
+  LEARN_COMMAND_TTL_MS,
+  SEND_COMMAND_TTL_MS,
   isHubOnline,
   mapDbActivityToUi,
   mapDbDeviceToUi,
@@ -36,6 +40,13 @@ import {
   type DbDeviceRow,
   type HubSummary,
 } from "@/lib/ir-types"
+import {
+  realtimeAckPayloadSchema,
+  realtimeOnlinePayloadSchema,
+  type RealtimeAckPayload,
+  type RealtimeChannelInfo,
+} from "@/lib/realtime-hub"
+import { createLocalId } from "@/lib/local-id"
 import { createClient, isSupabaseConfigured } from "@/lib/supabase/client"
 
 type Modal =
@@ -55,6 +66,18 @@ export type SendCommandResult = {
   commandId: string
   status: "succeeded" | "failed" | "expired"
   message: string
+}
+
+export type LearnCommandResult = {
+  ok: boolean
+  code?: string
+  error?: string
+}
+
+type PendingAck = {
+  resolve: (ack: RealtimeAckPayload) => void
+  reject: (err: Error) => void
+  timer: ReturnType<typeof setTimeout>
 }
 
 type WorkspaceContextValue = {
@@ -79,6 +102,8 @@ type WorkspaceContextValue = {
     button: RemoteButton,
     onProgress?: (message: string) => void
   ) => Promise<SendCommandResult>
+  isRealtimeReady: () => boolean
+  sendRealtimeLearn: (deviceId?: string) => Promise<LearnCommandResult>
 }
 
 const WorkspaceContext = createContext<WorkspaceContextValue | null>(null)
@@ -198,7 +223,36 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const [syncError, setSyncError] = useState("")
   const [saving, setSaving] = useState(false)
   const [modal, setModal] = useState<Modal>(null)
+  const [realtimeChannels, setRealtimeChannels] = useState<
+    RealtimeChannelInfo[]
+  >([])
+  const [realtimeLastSeen, setRealtimeLastSeen] = useState<
+    Record<string, number>
+  >({})
+  const [nowTick, setNowTick] = useState(() => Date.now())
   const loadingRef = useRef(false)
+  const activeChannelRef = useRef<{
+    hubId: string
+    topic: string
+    channel: RealtimeChannel
+    subscribed: boolean
+  } | null>(null)
+  const pendingAcksRef = useRef<Map<string, PendingAck>>(new Map())
+  const realtimeLastSeenRef = useRef<Record<string, number>>({})
+
+  const fetchRealtimeChannels = useCallback(async () => {
+    if (!configured) return
+    try {
+      const response = await fetch("/api/hubs/realtime", { cache: "no-store" })
+      if (!response.ok) return
+      const data = await response.json()
+      if (Array.isArray(data.channels)) {
+        setRealtimeChannels(data.channels as RealtimeChannelInfo[])
+      }
+    } catch {
+      // Bỏ qua nếu tạm mất mạng; hệ thống vẫn có HTTP fallback
+    }
+  }, [configured])
 
   const refreshWorkspace = useCallback(async () => {
     if (!configured) return
@@ -280,6 +334,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       )
       setPersistence("cloud")
       setSyncError("")
+      void fetchRealtimeChannels()
     } catch (err) {
       setPersistence("error")
       setSyncError(
@@ -290,7 +345,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     } finally {
       loadingRef.current = false
     }
-  }, [configured])
+  }, [configured, fetchRealtimeChannels])
 
   useEffect(() => {
     if (!configured) return
@@ -371,6 +426,173 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       void supabase.removeChannel(channel)
     }
   }, [configured, userId, refreshWorkspace])
+
+  // Cập nhật đồng hồ định kỳ để tự hết hạn trạng thái realtimeOnline khi ESP32 ngắt kết nối
+  useEffect(() => {
+    if (!configured || !userId) return
+    const timer = setInterval(() => setNowTick(Date.now()), 10_000)
+    return () => clearInterval(timer)
+  }, [configured, userId])
+
+  // Mở kênh Supabase Realtime Broadcast tới ESP32-S3 (độ trễ ~120-250ms, bỏ qua Vercel Function)
+  const primaryChannelInfo =
+    realtimeChannels.find(c => {
+      const seen = realtimeLastSeen[c.hubId] ?? 0
+      return nowTick - seen <= HUB_REALTIME_ONLINE_MS
+    }) ?? realtimeChannels[0]
+
+  const primaryHubId = primaryChannelInfo?.hubId ?? null
+  const primaryTopic = primaryChannelInfo?.topic ?? null
+
+  useEffect(() => {
+    if (!configured || !userId || !primaryHubId || !primaryTopic) {
+      activeChannelRef.current = null
+      return
+    }
+
+    const supabase = createClient()
+    const channel = supabase.channel(primaryTopic, {
+      config: { broadcast: { self: false, ack: false } },
+    })
+
+    const entry = {
+      hubId: primaryHubId,
+      topic: primaryTopic,
+      channel,
+      subscribed: false,
+    }
+    activeChannelRef.current = entry
+
+    const pendingAcks = pendingAcksRef.current
+
+    channel
+      .on("broadcast", { event: "hub.online" }, ({ payload }) => {
+        const parsed = realtimeOnlinePayloadSchema.safeParse(payload)
+        const targetHubId =
+          (parsed.success && parsed.data.hubId) || primaryHubId
+        const ts = Date.now()
+        realtimeLastSeenRef.current = {
+          ...realtimeLastSeenRef.current,
+          [targetHubId]: ts,
+        }
+        setRealtimeLastSeen(prev => ({ ...prev, [targetHubId]: ts }))
+      })
+      .on("broadcast", { event: "hub.ack" }, ({ payload }) => {
+        const parsed = realtimeAckPayloadSchema.safeParse(payload)
+        if (!parsed.success) return
+        const ack = parsed.data
+        const ts = Date.now()
+        realtimeLastSeenRef.current = {
+          ...realtimeLastSeenRef.current,
+          [primaryHubId]: ts,
+        }
+        setRealtimeLastSeen(prev => ({ ...prev, [primaryHubId]: ts }))
+
+        const pending = pendingAcks.get(ack.requestId)
+        if (pending) {
+          clearTimeout(pending.timer)
+          pendingAcks.delete(ack.requestId)
+          pending.resolve(ack)
+        }
+      })
+      .subscribe(status => {
+        entry.subscribed = status === "SUBSCRIBED"
+      })
+
+    return () => {
+      entry.subscribed = false
+      if (activeChannelRef.current === entry) {
+        activeChannelRef.current = null
+      }
+      pendingAcks.forEach((pending, id) => {
+        clearTimeout(pending.timer)
+        pending.reject(new Error("Kênh Realtime đã ngắt kết nối."))
+        pendingAcks.delete(id)
+      })
+      void supabase.removeChannel(channel)
+    }
+  }, [configured, userId, primaryHubId, primaryTopic])
+
+  const isRealtimeReady = useCallback(() => {
+    const active = activeChannelRef.current
+    if (!active || !active.subscribed) return false
+    const seen = realtimeLastSeenRef.current[active.hubId] ?? 0
+    return Date.now() - seen <= HUB_REALTIME_ONLINE_MS
+  }, [])
+
+  const sendRealtimeLearn = useCallback(
+    async (deviceId?: string): Promise<LearnCommandResult> => {
+      const active = activeChannelRef.current
+      if (!active || !active.subscribed) {
+        return { ok: false, error: "Kênh Realtime chưa sẵn sàng." }
+      }
+
+      const requestId = createLocalId()
+      const expiresAtMs = Date.now() + LEARN_COMMAND_TTL_MS
+
+      const ackPromise = new Promise<RealtimeAckPayload>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          pendingAcksRef.current.delete(requestId)
+          reject(new Error("Hết thời gian chờ học tín hiệu từ ESP32."))
+        }, LEARN_COMMAND_TTL_MS)
+        pendingAcksRef.current.set(requestId, { resolve, reject, timer })
+      })
+
+      const sendStatus = await active.channel.send({
+        type: "broadcast",
+        event: "cmd",
+        payload: {
+          version: 1,
+          type: "ir.learn",
+          requestId,
+          deviceId: deviceId ?? active.hubId,
+          expiresAtMs,
+        },
+      })
+
+      if (sendStatus !== "ok") {
+        const pending = pendingAcksRef.current.get(requestId)
+        if (pending) {
+          clearTimeout(pending.timer)
+          pendingAcksRef.current.delete(requestId)
+        }
+        return { ok: false, error: "Không gửi được lệnh học qua WebSocket." }
+      }
+
+      try {
+        const ack = await ackPromise
+        if (userId) {
+          const supabase = createClient()
+          void supabase.from("activities").insert({
+            owner_id: userId,
+            hub_id: active.hubId,
+            device_id: deviceId ?? null,
+            title: "Học tín hiệu IR",
+            detail: ack.ok
+              ? `Realtime · ${ack.code ?? "Đã nhận"}`
+              : (ack.message ?? "Học tín hiệu thất bại"),
+            status: ack.ok ? "succeeded" : "failed",
+          })
+        }
+        if (ack.ok && ack.code) {
+          return { ok: true, code: ack.code }
+        }
+        return {
+          ok: false,
+          error: ack.message ?? "Không nhận được tín hiệu NEC hợp lệ.",
+        }
+      } catch (err) {
+        return {
+          ok: false,
+          error:
+            err instanceof Error
+              ? err.message
+              : "Hết thời gian chờ học tín hiệu.",
+        }
+      }
+    },
+    [userId]
+  )
 
   const record = useCallback(
     (
@@ -660,6 +882,91 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       button: RemoteButton,
       onProgress?: (message: string) => void
     ): Promise<SendCommandResult> => {
+      // Ưu tiên kênh Supabase Realtime Broadcast (không đi qua Vercel Function, ~120-250ms)
+      const active = activeChannelRef.current
+      if (active && active.subscribed && isRealtimeReady()) {
+        const requestId = createLocalId()
+        const startedAt = Date.now()
+        const expiresAtMs = startedAt + SEND_COMMAND_TTL_MS
+        onProgress?.(`Đang phát ${button.name} (Realtime)…`)
+
+        const ackPromise = new Promise<RealtimeAckPayload>(
+          (resolve, reject) => {
+            const timer = setTimeout(() => {
+              pendingAcksRef.current.delete(requestId)
+              reject(
+                new Error(
+                  `Lệnh ${button.name} hết hạn (chưa nhận phản hồi WebSocket).`
+                )
+              )
+            }, 6000)
+            pendingAcksRef.current.set(requestId, { resolve, reject, timer })
+          }
+        )
+
+        const sendStatus = await active.channel.send({
+          type: "broadcast",
+          event: "cmd",
+          payload: {
+            version: 1,
+            type: "ir.send",
+            requestId,
+            deviceId: device.id,
+            code: button.signal.code.trim(),
+            expiresAtMs,
+          },
+        })
+
+        if (sendStatus === "ok") {
+          try {
+            const ack = await ackPromise
+            const rtt = Date.now() - startedAt
+            const finalStatus = ack.ok ? "succeeded" : "failed"
+            const msg = ack.ok
+              ? `Đã phát IR ${button.name} (${rtt} ms · Realtime).`
+              : (ack.message ?? `ESP32 xử lý thất bại ${button.name}.`)
+
+            if (userId) {
+              const supabase = createClient()
+              void supabase
+                .from("activities")
+                .insert({
+                  owner_id: userId,
+                  hub_id: active.hubId,
+                  device_id: device.id,
+                  title: `Gửi nút ${button.name}`,
+                  detail: ack.ok
+                    ? `${device.name} · ${rtt} ms (Realtime)`
+                    : (ack.message ?? `${device.name} · Thất bại`),
+                  status: finalStatus,
+                })
+                .then(({ error }) => {
+                  if (!error) void refreshWorkspace()
+                })
+            }
+
+            return { commandId: requestId, status: finalStatus, message: msg }
+          } catch (err) {
+            return {
+              commandId: requestId,
+              status: "expired",
+              message:
+                err instanceof Error
+                  ? err.message
+                  : `Hết thời gian chờ ESP32 phản hồi cho nút ${button.name}.`,
+            }
+          }
+        } else {
+          const pending = pendingAcksRef.current.get(requestId)
+          if (pending) {
+            clearTimeout(pending.timer)
+            pendingAcksRef.current.delete(requestId)
+          }
+          // Rơi xuống nhánh HTTP dự phòng nếu gửi Broadcast không thành công
+        }
+      }
+
+      // Nhánh dự phòng HTTP Supabase (khi ESP32 chưa mở WebSocket)
       onProgress?.(`Đang tạo lệnh ${button.name} trên Supabase…`)
       const response = await fetch("/api/esp32/send", {
         method: "POST",
@@ -733,15 +1040,25 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         message: `Hết thời gian chờ ESP32 phản hồi cho nút ${button.name}.`,
       }
     },
-    [refreshWorkspace]
+    [isRealtimeReady, refreshWorkspace, userId]
   )
+
+  const enrichedHubs: HubSummary[] = hubs.map(hub => {
+    const rtSeen = realtimeLastSeen[hub.id] ?? 0
+    const realtimeOnline = nowTick - rtSeen <= HUB_REALTIME_ONLINE_MS
+    return {
+      ...hub,
+      realtimeOnline,
+      online: hub.online || realtimeOnline,
+    }
+  })
 
   return (
     <WorkspaceContext.Provider
       value={{
         devices,
         activities,
-        hubs,
+        hubs: enrichedHubs,
         userEmail,
         persistence,
         syncError,
@@ -751,6 +1068,8 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         record,
         refreshWorkspace,
         sendCommand,
+        isRealtimeReady,
+        sendRealtimeLearn,
       }}
     >
       {children}

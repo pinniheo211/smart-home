@@ -10,7 +10,8 @@ import type {
 } from "@/lib/demo-data"
 import type { CommandStatus } from "@/lib/ir-messages"
 
-export const HUB_ONLINE_THRESHOLD_MS = 20_000
+export const HUB_ONLINE_THRESHOLD_MS = 90_000
+export const HUB_REALTIME_ONLINE_MS = 40_000
 export const SEND_COMMAND_TTL_MS = 15_000
 export const LEARN_COMMAND_TTL_MS = 35_000
 
@@ -20,6 +21,7 @@ export type HubSummary = {
   firmwareVersion: string | null
   lastSeenAt: string | null
   online: boolean
+  realtimeOnline?: boolean
   hasSecret: boolean
 }
 
